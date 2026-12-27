@@ -1,0 +1,72 @@
+#!/bin/sh
+# Block staged environment files and likely credentials before they enter Git history.
+# Emergency bypass (use sparingly): git commit --no-verify
+
+set -u
+
+repo_root=$(git rev-parse --show-toplevel) || exit 1
+cd "$repo_root" || exit 1
+
+blocked=0
+
+block() {
+    printf '\n[pre-commit] BLOCKED: %s\n' "$1" >&2
+    blocked=1
+}
+
+# High-confidence credential shapes.
+SECRET_RE='(sk-[A-Za-z0-9_-]{20,}|(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(^|[^A-Za-z0-9_])[A-Z][A-Z0-9_]*(API_KEY|APIKEY|SECRET_KEY|ACCESS_KEY|PRIVATE_KEY|CLIENT_SECRET|SECRET|TOKEN|PASSWORD|PASSWD)[[:space:]]*[:=][[:space:]]*"?[A-Za-z0-9_./+=-]{16,})'
+
+files=$(git -c core.quotePath=false ls-files)
+if [ -z "$files" ]; then
+    exit 0
+fi
+
+old_ifs=$IFS
+IFS='
+'
+for file in $files; do
+    IFS=$old_ifs
+
+    base=${file##*/}
+    case "$base" in
+        .env|.env.*|*.env)
+            case "$base" in
+                .env.example|.env.sample|.env.template) ;;
+                *)
+                    block "staged environment file '$file'. Run: git rm --cached -- '$file'"
+                    continue
+                    ;;
+            esac
+            ;;
+    esac
+
+    # Inspect the staged blob (index), not the working-tree copy.
+    findings=$(git show ":$file" 2>/dev/null | grep -I -n -E -e "$SECRET_RE" | while IFS=: read -r lineno content; do
+        lower=$(printf '%s' "$content" | tr '[:upper:]' '[:lower:]')
+        case "$lower" in
+            *placeholder*|*your_api*|*your-api*|*yourapi*|*your_key*|*your-key*|*yourkey*|*change_me*|*changeme*|*change-me*|*replace_me*|*replace-me*|*replaceme*|*dummy*|*example*|*xxxx*|*'****'*|*redacted*|*sample*|*fake*)
+                continue
+                ;;
+        esac
+        printf '%s\n' "$lineno"
+    done)
+
+    if [ -n "$findings" ]; then
+        lines=$(printf '%s' "$findings" | tr '\n' ',' | sed 's/,$//')
+        block "possible API key/secret in '$file' at line(s) $lines (content hidden)."
+    fi
+done
+IFS=$old_ifs
+
+if [ "$blocked" -ne 0 ]; then
+    cat >&2 <<'EOF'
+
+[pre-commit] Commit aborted: remove the secret from the staged content first.
+[pre-commit] Keep real values only in untracked local .env files; rotate any key that was exposed.
+[pre-commit] To stop tracking a file while keeping it locally: git rm --cached -- <file>
+EOF
+    exit 1
+fi
+
+exit 0
